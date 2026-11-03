@@ -1,0 +1,1017 @@
+#!/usr/bin/env python3
+"""HuskNet: throwaway HuskSync test networks in Docker.
+
+    ./husknet up [paper|folia|fabric] [VERSION]   start a network, or update it to match
+    ./husknet down                                remove it and everything it created
+    ./husknet status | logs | console | restart | config
+
+A network is a Velocity proxy, backend servers running your locally built HuskSync jar, a
+database and Redis, all in one Docker Compose project. HuskNet keeps no files of its own: the
+Compose file is generated in memory and piped to `docker compose`, and `down` removes every
+container, volume and network in the project. Tests can join bot players to a network (see Bot).
+
+Needs Python 3.9+ and Docker with Compose 2.23.1+ (e.g. OrbStack or Docker Desktop).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROG = "husknet"  # how messages refer to this script; main() sets it from argv
+
+PLATFORMS = ("paper", "folia", "fabric")
+SERVERS = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta")
+VERSION = re.compile(r"\d+\.\d+(?:\.\d+)?")
+JAR = re.compile(r"HuskSync-(Bukkit|Fabric)-.+\+mc\.(\d+\.\d+(?:\.\d+)?)\.jar")
+
+SERVER_IMAGE = "itzg/minecraft-server:java{java}"
+PROXY_IMAGE = "itzg/mc-proxy:java25"  # Velocity 4 needs Java 25
+REDIS_IMAGE = "redis:8-alpine"
+BOT_IMAGE = "node:24-alpine"  # runs bot.js
+MINEFLAYER = "mineflayer@4"  # installed in each bot's container as it starts, which takes a few seconds
+# Shared by the proxy and its servers. It needn't be secret: only the proxy is reachable from outside Docker.
+FORWARDING_SECRET = "husknet"
+
+# What HuskSync logs once it's connected to the database and Redis, or when it gives up
+HUSKSYNC_READY = "Successfully initialized data syncer"
+HUSKSYNC_FAILED = "HuskSync has failed to load"
+# What HuskSync tells a player, in its default language, when it can't sync their data
+HUSKSYNC_SYNC_FAILED = "Failed to synchronize your data"
+
+
+class HusknetError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Database:
+    image: str
+    data: str  # data directory in the container
+    env: dict
+    healthcheck: tuple
+    client: tuple  # interactive client, for `husknet console db`
+    run_flag: str  # client flag that runs a single statement
+    husksync: dict  # `database` section of HuskSync's config.yml
+
+
+def _credentials(port: int) -> dict:
+    return {"host": "db", "port": port, "database": "husksync", "username": "husksync", "password": "husksync"}
+
+
+DATABASES = {
+    "mariadb": Database(
+        image="mariadb:11",
+        data="/var/lib/mysql",
+        env={"MARIADB_DATABASE": "husksync", "MARIADB_USER": "husksync", "MARIADB_PASSWORD": "husksync",
+             "MARIADB_RANDOM_ROOT_PASSWORD": "1"},
+        healthcheck=("healthcheck.sh", "--connect", "--innodb_initialized"),
+        client=("mariadb", "-uhusksync", "-phusksync", "husksync"),
+        run_flag="-e",
+        husksync={"type": "MARIADB", "credentials": _credentials(3306)},
+    ),
+    "mysql": Database(
+        image="mysql:8.4",
+        data="/var/lib/mysql",
+        env={"MYSQL_DATABASE": "husksync", "MYSQL_USER": "husksync", "MYSQL_PASSWORD": "husksync",
+             "MYSQL_RANDOM_ROOT_PASSWORD": "1"},
+        healthcheck=("mysqladmin", "ping", "-h", "127.0.0.1", "-uhusksync", "-phusksync"),
+        client=("mysql", "-uhusksync", "-phusksync", "husksync"),
+        run_flag="-e",
+        # Without SSL, MySQL 8 only lets clients log in if they may fetch the server's public key
+        husksync={"type": "MYSQL", "credentials": {**_credentials(3306), "parameters": (
+            "?autoReconnect=true&useSSL=false&allowPublicKeyRetrieval=true&useUnicode=true&characterEncoding=UTF-8")}},
+    ),
+    "postgres": Database(
+        image="postgres:18-alpine",
+        data="/var/lib/postgresql",
+        env={"POSTGRES_DB": "husksync", "POSTGRES_USER": "husksync", "POSTGRES_PASSWORD": "husksync"},
+        healthcheck=("pg_isready", "-h", "127.0.0.1", "-U", "husksync", "-d", "husksync"),
+        client=("psql", "-U", "husksync", "husksync"),
+        run_flag="-c",
+        husksync={"type": "POSTGRES", "credentials": {**_credentials(5432), "parameters": ""}},
+    ),
+    "mongo": Database(
+        image="mongo:8",
+        data="/data/db",
+        env={"MONGO_INITDB_ROOT_USERNAME": "husksync", "MONGO_INITDB_ROOT_PASSWORD": "husksync"},
+        healthcheck=("mongosh", "--quiet", "--eval", "db.adminCommand('ping')"),
+        client=("mongosh", "-u", "husksync", "-p", "husksync", "--authenticationDatabase", "admin", "husksync"),
+        run_flag="--eval",
+        # The image creates the user in the admin database
+        husksync={"type": "MONGO", "credentials": _credentials(27017),
+                  "mongo_settings": {"parameters": "?retryWrites=true&w=majority&authSource=admin"}},
+    ),
+}
+
+
+@dataclass
+class Spec:
+    """A network to run. `resolve()` builds one from CLI-style arguments; `compose_file()` renders it."""
+
+    platform: str  # paper, folia or fabric
+    version: str  # Minecraft version
+    jar: Path  # HuskSync jar for that platform and version
+    name: str = "husknet"  # Compose project name
+    servers: int = 2
+    db: str = "mariadb"
+    plugins: list = field(default_factory=list)  # jar files, directories of jars, URLs or Modrinth slugs
+    husksync: dict = field(default_factory=dict)  # merged over husknet's HuskSync config.yml
+    env: dict = field(default_factory=dict)  # extra environment for every server
+    ops: list = field(default_factory=list)  # players to make operator on every server
+    port: str = "127.0.0.1:25565"  # HOST:PORT for the proxy; port 0 picks a free one
+    java: int = 0  # Java version for the servers; 0 for the one Mojang requires
+
+    @property
+    def server_names(self) -> tuple:
+        return SERVERS[:self.servers]
+
+
+# ── The Compose file ────────────────────────────────────────────────────────────────────────────
+
+
+def compose_file(spec: Spec) -> dict:
+    """The Compose file for a network, as a dict ready for `json.dumps`."""
+    db = DATABASES[spec.db]
+    fabric = spec.platform == "fabric"
+    servers = spec.server_names
+
+    # Files put into the containers. JSON is valid YAML, and the servers rewrite these files as YAML
+    # with every other setting at its default, so they only hold what husknet changes.
+    husksync = deep_merge({
+        "check_for_updates": False,
+        "debug_logging": True,
+        "database": db.husksync,
+        "redis": {"credentials": {"host": "redis", "port": 6379}},
+    }, spec.husksync)
+    configs = {"husksync": to_json(husksync), "velocity": velocity_toml(servers)}
+    # The image copies /plugins, /mods and /config into the server's folders of the same names
+    server_configs = [{"source": "husksync",
+                       "target": "/config/husksync/config.yml" if fabric else "/plugins/HuskSync/config.yml"}]
+    if not fabric:
+        configs["paper-global"] = to_json(
+            {"proxies": {"velocity": {"enabled": True, "online-mode": False, "secret": FORWARDING_SECRET}}})
+        server_configs.append({"source": "paper-global", "target": "/config/paper-global.yml"})
+
+    local_jars, urls, watched = [spec.jar], [], [spec.jar]
+    modrinth = ["fabric-api", "fabricproxy-lite"] if fabric else []
+    for plugin in spec.plugins:
+        kind = plugin_kind(plugin)
+        if kind == "url":
+            urls.append(plugin)
+        elif kind == "modrinth":
+            modrinth.append(plugin)
+        else:
+            path = Path(plugin).expanduser().resolve()
+            local_jars += sorted(path.glob("*.jar")) if path.is_dir() else [path]
+            watched.append(path)
+    mounts = []
+    for jar in local_jars:
+        target = f"{'/mods' if fabric else '/plugins'}/husknet-{jar.name}"
+        if any(mount["target"] == target for mount in mounts):
+            raise HusknetError(f"Two of the jars to install are called {jar.name}")
+        mounts.append(bind(jar, target))
+
+    env = {
+        "EULA": "TRUE",
+        "TYPE": spec.platform.upper(),
+        "VERSION": spec.version,
+        "ONLINE_MODE": "FALSE",  # behind a proxy, which also runs in offline mode so any username can join
+        "ENFORCE_SECURE_PROFILE": "FALSE",
+        # The image copies husknet's jars in from /plugins or /mods. Clearing the old copies first means a
+        # rebuilt, older or dropped jar never lingers (the image skips same-size or newer files).
+        "REMOVE_OLD_MODS": "TRUE",
+        "REMOVE_OLD_MODS_INCLUDE": "husknet-*.jar",
+    }
+    if urls:
+        env["MODS" if fabric else "PLUGINS"] = "\n".join(urls)
+    if modrinth:
+        env["MODRINTH_PROJECTS"] = "\n".join(modrinth)
+    if fabric:
+        env["FABRIC_PROXY_SECRET"] = FORWARDING_SECRET
+    if spec.ops:
+        env["OPS"] = ",".join(f"{player}:offline" for player in spec.ops)
+    env.update(spec.env)
+
+    services = {
+        "db": {
+            "image": db.image,
+            "container_name": f"{spec.name}-db",
+            "environment": db.env,
+            "volumes": [volume(spec.db, db.data)],
+            "labels": {"husknet.db": spec.db},
+            "healthcheck": healthcheck(*db.healthcheck),
+        },
+        "redis": {
+            "image": REDIS_IMAGE,
+            "container_name": f"{spec.name}-redis",
+            "volumes": [volume("redis", "/data")],
+            "healthcheck": healthcheck("redis-cli", "ping"),
+        },
+        "proxy": {
+            "image": PROXY_IMAGE,
+            "container_name": f"{spec.name}-proxy",
+            "environment": {"TYPE": "VELOCITY", "VELOCITY_FORWARDING_SECRET": FORWARDING_SECRET},
+            "ports": [port_mapping(spec.port)],
+            "volumes": [volume("proxy", "/server")],
+            "configs": [{"source": "velocity", "target": "/config/velocity.toml"}],
+            "labels": {"husknet.revision": fingerprint([configs["velocity"]], [])},
+            "healthcheck": healthcheck("/usr/bin/health.sh"),
+        },
+    }
+    # Compose recreates a container when its definition changes, but not when a file it uses does
+    revision = fingerprint([configs[c["source"]] for c in server_configs], watched)
+    for name in servers:
+        services[name] = {
+            "image": SERVER_IMAGE.format(java=spec.java or java_version(spec.version)),
+            "container_name": f"{spec.name}-{name}",
+            "environment": {**env, "HUSKSYNC_SERVER_NAME": name},
+            "volumes": [volume(name, "/data"), *mounts],
+            "configs": server_configs,
+            "labels": {"husknet.platform": spec.platform, "husknet.version": spec.version,
+                       "husknet.jar": spec.jar.name, "husknet.revision": revision},
+            "depends_on": {"db": {"condition": "service_healthy"}, "redis": {"condition": "service_healthy"}},
+            "healthcheck": healthcheck("mc-health", start_period="5m"),
+            "stop_grace_period": "1m",  # time for HuskSync to save players when a server stops
+        }
+
+    return escape({
+        "name": spec.name,
+        "services": services,
+        "volumes": {name: {} for name in (spec.db, "redis", "proxy", *servers)},
+        "configs": {name: {"content": content} for name, content in configs.items()},
+    })
+
+
+def velocity_toml(servers) -> str:
+    """Velocity config naming the servers; Velocity defaults (and on upgrade, migrates) everything else."""
+    return "\n".join([
+        'config-version = "2.8"',
+        'bind = "0.0.0.0:25565"',
+        'motd = "<#00fb9a>HuskNet"',
+        "online-mode = false",
+        "force-key-authentication = false",
+        'player-info-forwarding-mode = "modern"',
+        "",
+        "[servers]",
+        *(f'{server} = "{server}:25565"' for server in servers),
+        "try = [" + ", ".join(f'"{server}"' for server in servers) + "]",
+        "",
+        "[forced-hosts]",
+        "",
+    ])
+
+
+def plugin_kind(plugin: str) -> str:
+    """How to install a --plugin: as a 'url', a 'path' (jar or directory of jars) or a 'modrinth' project."""
+    if re.match(r"https?://", plugin):
+        return "url"
+    path = Path(plugin).expanduser()
+    if path.exists():
+        return "path"
+    if "/" in plugin or plugin.endswith(".jar"):
+        raise HusknetError(f"--plugin {plugin}: no such file or directory")
+    return "modrinth"
+
+
+def healthcheck(*test: str, start_period: str = "2m") -> dict:
+    # Checking every second while starting lets `up --wait` return as soon as everything is ready
+    return {"test": ["CMD", *test], "interval": "10s", "timeout": "5s", "retries": 3,
+            "start_period": start_period, "start_interval": "1s"}
+
+
+def port_mapping(port: str) -> dict:
+    host, _, published = port.rpartition(":")
+    mapping = {"target": 25565, "host_ip": host or "127.0.0.1", "protocol": "tcp"}
+    if published != "0":  # no published port: Docker picks a free one
+        mapping["published"] = published
+    return mapping
+
+
+def volume(name: str, target: str) -> dict:
+    return {"type": "volume", "source": name, "target": target}
+
+
+def bind(path: Path, target: str) -> dict:
+    return {"type": "bind", "source": str(path), "target": target, "read_only": True}
+
+
+def fingerprint(texts, paths) -> str:
+    """A hash that changes when any of the texts, or any file under the paths, changes."""
+    digest = hashlib.sha256()
+    for text in texts:
+        digest.update(text.encode())
+    for path in paths:
+        for file in sorted(path.rglob("*")) if path.is_dir() else [path]:
+            if file.is_file():
+                stat = file.stat()
+                digest.update(f"{file}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    return digest.hexdigest()[:12]
+
+
+def escape(value):
+    """Escape `$` so Compose doesn't read it as variable interpolation."""
+    if isinstance(value, str):
+        return value.replace("$", "$$")
+    if isinstance(value, dict):
+        return {key: escape(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [escape(item) for item in value]
+    return value
+
+
+def to_json(value) -> str:
+    return json.dumps(value, indent=2) + "\n"
+
+
+def deep_merge(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            value = deep_merge(merged[key], value)
+        merged[key] = value
+    return merged
+
+
+def java_version(version: str) -> int:
+    """The Java version Mojang requires: 25 from Minecraft 26.1, 21 before that."""
+    return 25 if version_key(version) >= (26,) else 21
+
+
+def version_key(version: str) -> tuple:
+    return tuple(int(part) for part in VERSION.match(version).group().split("."))
+
+
+# ── Turning arguments into a Spec ───────────────────────────────────────────────────────────────
+
+
+def resolve(targets=(), *, jar=None, **options) -> Spec:
+    """A Spec from `up`'s arguments: an optional platform and version (in either order), then options.
+
+    Without --jar, the jar is the newest HuskSync build for the platform in target/, and the version
+    defaults to the newest one built.
+    """
+    platform, version = "paper", None
+    for target in targets:
+        if target.lower() in PLATFORMS:
+            platform = target.lower()
+        elif VERSION.fullmatch(target):
+            version = target
+        else:
+            raise HusknetError(f"{target!r} is neither a platform ({', '.join(PLATFORMS)}) nor a Minecraft version")
+
+    if jar:
+        jar = Path(jar).expanduser().resolve()
+        if not jar.is_file():
+            raise HusknetError(f"--jar {jar}: no such file")
+        match = JAR.fullmatch(jar.name)
+        version = version or (match and match[2])
+        if not version:
+            raise HusknetError(f"Can't tell which Minecraft version {jar.name} is for; pass it, e.g. `up 1.21.8`")
+    else:
+        jar, version = find_jar(platform, version)
+    return Spec(platform=platform, version=version, jar=jar, **options)
+
+
+def find_jar(platform: str, version: str | None) -> tuple:
+    """The newest HuskSync jar for a platform and version (by default, the newest version built)."""
+    kind = "Fabric" if platform == "fabric" else "Bukkit"  # Folia runs the Bukkit jar
+    jars = {}
+    for directory in jar_dirs():
+        for path in directory.glob(f"HuskSync-{kind}-*.jar"):
+            match = JAR.fullmatch(path.name)
+            if match and (match[2] not in jars or path.stat().st_mtime > jars[match[2]].stat().st_mtime):
+                jars[match[2]] = path
+
+    build = f"./gradlew :{kind.lower()}:{version or '<version>'}:build"
+    if not jars:
+        searched = " or ".join(str(directory) for directory in jar_dirs())
+        raise HusknetError(f"No HuskSync-{kind} jars in {searched}. Build one in HuskSync ({build}), or pass --jar.")
+    version = version or max(jars, key=version_key)
+    if version not in jars:
+        built = ", ".join(sorted(jars, key=version_key))
+        raise HusknetError(f"No HuskSync-{kind} jar for Minecraft {version} (built: {built}). Build it in"
+                           f" HuskSync ({build}), or pass --jar.")
+    return jars[version], version
+
+
+def jar_dirs() -> list:
+    """Where to look for HuskSync jars: $HUSKNET_JARS, or else target/ in the current directory and in the
+    HuskSync folder next to HuskNet's."""
+    if os.environ.get("HUSKNET_JARS"):
+        return [Path(os.environ["HUSKNET_JARS"]).expanduser().resolve()]
+    return list(dict.fromkeys([Path.cwd() / "target", HERE.parent / "HuskSync" / "target"]))
+
+
+def check_build(platform: str, version: str) -> None:
+    """Fail early if PaperMC has no build of the platform for the version (Folia's builds are patchy)."""
+    if platform == "fabric":
+        return
+    project = f"https://fill.papermc.io/v3/projects/{platform}"
+    try:
+        fetch(f"{project}/versions/{version}/builds/latest")
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            return
+        try:
+            versions = [v for group in fetch(project)["versions"].values() for v in group
+                        if VERSION.fullmatch(v) and version_key(v) >= (1, 21)]
+        except (OSError, ValueError, KeyError):
+            versions = []
+        available = f" (it has {', '.join(sorted(versions, key=version_key))})" if versions else ""
+        raise HusknetError(f"{platform.title()} has no build for Minecraft {version}{available}") from None
+    except (OSError, ValueError):
+        pass  # offline, or the API is down: the server will report it
+
+
+def fetch(url: str):
+    request = urllib.request.Request(url, headers={"User-Agent": "husknet (HuskSync test network)"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def parse_pairs(items, nested: bool = False) -> dict:
+    """KEY=VALUE pairs as a dict. Nested ones (for --set) split keys on dots and read values as JSON if they can."""
+    result = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise HusknetError(f"Expected KEY=VALUE, got {item!r}")
+        if not nested:
+            result[key] = value
+            continue
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass  # a plain string, like DELAY
+        *parents, leaf = key.split(".")
+        node = result
+        for part in parents:
+            node = node.setdefault(part, {})
+            if not isinstance(node, dict):
+                raise HusknetError(f"--set {item}: {part} is already set to a value")
+        node[leaf] = value
+    return result
+
+
+# ── Running it ──────────────────────────────────────────────────────────────────────────────────
+
+
+def up(spec: Spec, overrides=()) -> None:
+    """Start the network, or bring a running one in line with `spec`, and wait until HuskSync is up everywhere."""
+    require_compose()
+    current = deployment(spec.name)
+    if current and current["platform"] != spec.platform:
+        raise HusknetError(f"{spec.name!r} is running {current['platform']} {current['version']}. Run"
+                           f" `{PROG} down{name_option(spec.name)}` first, or pick another --name.")
+    if current and version_key(spec.version) < version_key(current["version"]):
+        raise HusknetError(f"{spec.name!r} is on {current['version']}, and worlds can't be downgraded to"
+                           f" {spec.version}. Run `{PROG} down{name_option(spec.name)}` first.")
+    check_build(spec.platform, spec.version)
+
+    print(f"{bold(spec.name)}: {spec.platform} {spec.version} · {spec.servers} server(s) · {spec.db} · {spec.jar.name}")
+    files = ["-f", "-", *(arg for path in overrides for arg in ("-f", str(path)))]
+    model = json.dumps(compose_file(spec))
+    if docker("compose", "-p", spec.name, *files, "up", "--wait", "--remove-orphans", input=model):
+        show_failures(spec.name)
+        raise HusknetError("The network didn't come up; see the output above.")
+    wait_for_husksync(spec.name, spec.server_names)
+
+    option = name_option(spec.name)
+    print(f"\n{green('✔')} HuskSync is up on {', '.join(spec.server_names)}\n"
+          f"  Join      {proxy_address(spec.name)}  (switch servers with /server <name>)\n"
+          f"  Console   {PROG} console{option} {spec.server_names[0]} [COMMAND]   (or db, redis)\n"
+          f"  Logs      {PROG} logs{option} [SERVICE]\n"
+          f"  Remove    {PROG} down{option}")
+
+
+def down(name: str, images: bool = False) -> None:
+    """Remove the network's containers, volumes and networks; with `images`, the images husknet uses too."""
+    used = docker_output("ps", "--all", "--filter", f"label=com.docker.compose.project={name}",
+                         "--format", "{{.Image}}").split()
+    if resources(name):
+        docker("compose", "-p", name, "down", "--volumes", "--remove-orphans")
+        # Compose finds a project's resources by label; sweep up anything it missed
+        for kind, ids in resources(name).items():
+            docker(kind, "rm", *(["--force", "--volumes"] if kind == "container" else []), *ids)
+        leftovers = resources(name)
+        if leftovers:
+            raise HusknetError(f"Couldn't remove {leftovers}")
+        print(f"{green('✔')} Removed {name!r}: its containers, volumes and network.")
+    elif not images:
+        print(f"No network named {name!r}.")
+        return
+    if not images:
+        print(f"  Its images stay cached for next time; `{PROG} down --images` removes them too.")
+        return
+    candidates = dict.fromkeys([*used, SERVER_IMAGE.format(java=21), SERVER_IMAGE.format(java=25), PROXY_IMAGE,
+                                REDIS_IMAGE, BOT_IMAGE, *(db.image for db in DATABASES.values())])
+    removed, in_use = [], []
+    for image in candidates:
+        if docker_output("images", "--quiet", image).strip():
+            result = subprocess.run(["docker", "image", "rm", image], capture_output=True, text=True)
+            (in_use if result.returncode else removed).append(image)
+    print(f"{green('✔')} Removed {len(removed)} image(s)" + (f"; kept {', '.join(in_use)} (in use)" if in_use else ""))
+
+
+def status(name: str) -> None:
+    current = deployment(name)
+    if not current:
+        print(f"No network named {name!r}.")
+        return
+    print(f"{bold(name)}: {current['platform']} {current['version']} · {current['jar']}"
+          f" · join at {proxy_address(name)}")
+    docker("compose", "-p", name, "ps", "--all", "--format", "table {{.Service}}\t{{.Status}}\t{{.Ports}}")
+
+
+def restart(name: str, services=()) -> None:
+    """Restart services (all by default), keeping their data, and wait until they're back."""
+    current = deployment(name)
+    if not current:
+        raise HusknetError(f"No network named {name!r}.")
+    if docker("compose", "-p", name, "restart", *services):
+        raise HusknetError("Restart failed; see the output above.")
+    wait_healthy(name, services)
+    wait_for_husksync(name, [service for service in services or current["servers"] if service in current["servers"]])
+    print(f"{green('✔')} Restarted {', '.join(services) or name}")
+
+
+def console(name: str, service: str, words=()) -> int:
+    """Open a console on a service: RCON on a server, or the db or redis client. With a command, just run it."""
+    if words:
+        print(command(name, service, *words), end="")
+        return 0
+    tty = [] if sys.stdin.isatty() and sys.stdout.isatty() else ["-T"]
+    log = None
+    if service in SERVERS:  # HuskSync replies in the server log, so show it alongside the RCON prompt
+        print(f"{bold(service)}: the server log follows as you type commands. Ctrl-D leaves.", flush=True)
+        log = subprocess.Popen(["docker", "logs", "--follow", "--tail", "0", f"{name}-{service}"])
+    try:
+        return docker("compose", "-p", name, "exec", *tty, service, *console_command(name, service, []))
+    finally:
+        if log:
+            log.terminate()
+
+
+def command(name: str, service: str, *args: str) -> str:
+    """Run one console command, e.g. `command("husknet", "alpha", "husksync", "status")`, and return its output.
+
+    On a server that's the RCON reply plus whatever the server logs while running the command: HuskSync
+    replies to anyone but a player in the server log.
+    """
+    argv = ["compose", "-p", name, "exec", "-T", service, *console_command(name, service, list(args))]
+    if service not in SERVERS:
+        return docker_output(*argv)
+    container = f"{name}-{service}"
+    mark = docker_output("logs", "--timestamps", "--tail", "1", container).split(" ", 1)[0] or "0"
+    reply = docker_output(*argv).strip()
+    logged, changed, deadline = [], time.monotonic(), time.monotonic() + 5
+    while time.monotonic() - changed < 0.5 and time.monotonic() < deadline:  # until the log goes quiet
+        time.sleep(0.1)
+        lines = logs_since(container, mark)
+        if len(lines) != len(logged):
+            logged, changed = lines, time.monotonic()
+    return "".join(f"{line}\n" for line in [reply, *logged] if line)
+
+
+def logs_since(container: str, mark: str) -> list:
+    """A container's log lines since `mark`, without RCON's connection chatter. `mark` is a Unix time, or a log
+    line's timestamp, in which case that line is left out."""
+    result = subprocess.run(["docker", "logs", "--timestamps", "--since", mark, container],
+                            capture_output=True, text=True)
+    lines = [line.split(" ", 1) for line in (result.stdout + result.stderr).splitlines()]
+    return [line[-1] for line in lines if line[0] != mark and "Thread RCON Client" not in line[-1]]
+
+
+def console_command(name: str, service: str, command: list) -> list:
+    if service in SERVERS:
+        return ["rcon-cli", *command]
+    if service == "redis":
+        return ["redis-cli", *command]
+    if service == "db":
+        db = DATABASES[docker_output("inspect", "--format", '{{index .Config.Labels "husknet.db"}}', f"{name}-db").strip()]
+        return [*db.client, *([db.run_flag, " ".join(command)] if command else [])]
+    raise HusknetError(f"There's no console for {service!r}; pick a server ({', '.join(SERVERS[:2])}, ...), db or redis.")
+
+
+def deployment(name: str):
+    """The platform, version, jar and servers of a running network, or None if there's no such network."""
+    rows = docker_output(
+        "ps", "--all", "--filter", f"label=com.docker.compose.project={name}", "--filter", "label=husknet.platform",
+        "--format", '{{.Label "com.docker.compose.service"}} {{.Label "husknet.platform"}}'
+                    ' {{.Label "husknet.version"}} {{.Label "husknet.jar"}}',
+    ).split("\n")
+    rows = sorted((row.split() for row in rows if row.strip()), key=lambda row: SERVERS.index(row[0]))
+    if not rows:
+        return None
+    return {"servers": [row[0] for row in rows], "platform": rows[0][1], "version": rows[0][2], "jar": rows[0][3]}
+
+
+def resources(name: str) -> dict:
+    """IDs of the containers, volumes and networks in a Compose project, by kind."""
+    label = f"label=com.docker.compose.project={name}"
+    found = {
+        "container": docker_output("ps", "--all", "--quiet", "--filter", label).split(),
+        "volume": docker_output("volume", "ls", "--quiet", "--filter", label).split(),
+        "network": docker_output("network", "ls", "--quiet", "--filter", label).split(),
+    }
+    return {kind: ids for kind, ids in found.items() if ids}
+
+
+def wait_healthy(name: str, services=(), timeout: float = 300) -> None:
+    """Wait until the services (by default, all of them) are running and healthy."""
+    deadline = time.monotonic() + timeout
+    while True:
+        states = [state for state in compose_ps(name) if not services or state["Service"] in services]
+        if any(state["State"] != "running" or state.get("Health") == "unhealthy" for state in states):
+            show_failures(name)
+            raise HusknetError("A service didn't come back up; see the output above.")
+        pending = [state["Service"] for state in states if state.get("Health") not in ("", "healthy")]
+        if not pending:
+            return
+        if time.monotonic() > deadline:
+            raise HusknetError(f"Timed out waiting for {', '.join(pending)}")
+        time.sleep(1)
+
+
+def wait_for_husksync(name: str, servers, timeout: float = 120) -> None:
+    """Wait for HuskSync to enable on each server. (On Fabric, it does so just after the server starts.)"""
+    deadline = time.monotonic() + timeout
+    pending, failures = list(servers), {}
+    while pending:
+        for server in list(pending):
+            log = server_log(name, server)
+            if HUSKSYNC_FAILED in log:
+                failures[server] = log[log.index(HUSKSYNC_FAILED):].splitlines()[:15]
+            elif HUSKSYNC_READY not in log:
+                continue
+            pending.remove(server)
+        if pending and time.monotonic() > deadline:
+            raise HusknetError(f"HuskSync hasn't started on {', '.join(pending)}; see `{PROG} logs"
+                              f"{name_option(name)} {pending[0]}`.")
+        if pending:
+            time.sleep(1)
+    for server, lines in failures.items():
+        print(red(f"\n{server}:"), *lines, sep="\n  ")
+    if failures:
+        raise HusknetError(f"HuskSync failed to load on {', '.join(failures)}; see `{PROG} logs{name_option(name)}"
+                          f" {next(iter(failures))}`.")
+
+
+def server_log(name: str, server: str) -> str:
+    """The log of a server's current run (Docker keeps earlier runs' logs across restarts)."""
+    container = f"{name}-{server}"
+    started = docker_output("inspect", "--format", "{{.State.StartedAt}}", container).strip()
+    result = subprocess.run(["docker", "logs", "--since", started, container], capture_output=True, text=True)
+    return result.stdout + result.stderr
+
+
+def show_failures(name: str) -> None:
+    """Print the end of the log of every service that isn't running and healthy."""
+    for service in compose_ps(name):
+        if service["State"] != "running" or service.get("Health") not in ("", "healthy"):
+            print(red(f"\n{service['Service']}: {service.get('Status') or service['State']}"))
+            docker("logs", "--tail", "30", service["Name"])
+
+
+def compose_ps(name: str) -> list:
+    """The state of each of the network's containers, as reported by `docker compose ps`."""
+    output = docker_output("compose", "-p", name, "ps", "--all", "--format", "json").strip()
+    # Compose prints one JSON object per line (older versions printed one array)
+    return json.loads(output) if output.startswith("[") else [json.loads(line) for line in output.splitlines()]
+
+
+def proxy_address(name: str) -> str:
+    address = docker_output("port", f"{name}-proxy", "25565").split("\n")[0].strip()
+    host, _, port = address.rpartition(":")
+    return f"localhost:{port}" if host in ("127.0.0.1", "0.0.0.0") else address
+
+
+def require_compose() -> None:
+    version = docker_output("compose", "version", "--short").strip()
+    found = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version)
+    if found and tuple(map(int, found.groups())) < (2, 23, 1):
+        raise HusknetError(f"husknet needs Docker Compose 2.23.1 or newer; this is {version}.")
+
+
+def docker(*args: str, input: str | None = None) -> int:
+    """Run a docker command, streaming its output, and return its exit code."""
+    sys.stdout.flush()  # so our output comes before docker's when stdout is a pipe
+    try:
+        return subprocess.run(["docker", *args], input=input, text=True).returncode
+    except FileNotFoundError:
+        raise HusknetError(DOCKER_MISSING) from None
+
+
+def docker_output(*args: str) -> str:
+    """Run a docker command and return its output."""
+    try:
+        result = subprocess.run(["docker", *args], capture_output=True, text=True)
+    except FileNotFoundError:
+        raise HusknetError(DOCKER_MISSING) from None
+    if result.returncode:
+        raise HusknetError(result.stderr.strip() or f"`docker {' '.join(args)}` failed")
+    return result.stdout
+
+
+DOCKER_MISSING = "Docker isn't installed. Install OrbStack (https://orbstack.dev) or Docker Desktop, and try again."
+
+
+def name_option(name: str) -> str:
+    return "" if name == "husknet" else f" --name {name}"
+
+
+def _style(code: str):
+    enabled = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    return lambda text: f"\033[{code}m{text}\033[0m" if enabled else text
+
+
+bold, green, red = _style("1"), _style("32"), _style("31")
+
+
+# ── Bots ────────────────────────────────────────────────────────────────────────────────────────
+
+
+class Unsupported(HusknetError):
+    """Mineflayer, which runs the bots, can't join the network's Minecraft version (yet)."""
+
+
+class Bot:
+    """A bot player, for tests. `Bot(name, "Alice")` joins network `name` as Alice (the proxy is in offline
+    mode, so any name works), and returns once HuskSync has synced Alice's data. Until then, HuskSync ignores
+    a player's commands, and doesn't save their data if they leave. If HuskSync says it couldn't sync them,
+    or hasn't within `timeout` seconds, this raises a HusknetError with the bot's messages and the server's log.
+
+    The bot is a Mineflayer bot (https://github.com/PrismarineJS/mineflayer) running bot.js in a container on
+    the network. `eval()` runs JavaScript in it, and the other methods are shortcuts. `close()` it, or use it
+    in a `with` block, to leave.
+    """
+
+    def __init__(self, name: str, username: str, timeout: float = 30):
+        current = deployment(name)
+        if not current:
+            raise HusknetError(f"No network named {name!r}.")
+        self.network, self.username = name, username
+        self.server = current["servers"][0]  # where the proxy sends players first
+        self._labels = [f"com.docker.compose.project={name}", f"husknet.bot={username}"]
+        self._replies = queue.Queue()
+        self._requests = 0
+        self._messages_read = 0
+        install = f"npm install --loglevel=error --no-audit --no-fund --no-update-notifier {MINEFLAYER}"
+        start = f'{install} >/dev/null && exec node bot.js "$@"'  # npm's errors still go to stderr
+        self._process = subprocess.Popen(
+            ["docker", "run", "--rm", "--interactive", "--init", "--network", f"{name}_default",
+             # Labelled as part of the network, so `down` removes it if it's still running
+             *(arg for label in self._labels for arg in ("--label", label)),
+             "--volume", f"{HERE / 'bot.js'}:/bot/bot.js:ro", "--workdir", "/bot", BOT_IMAGE,
+             "sh", "-c", start, "sh", username, current["version"]],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+        try:
+            self.eval("spawned", 180)  # installing Mineflayer takes a few seconds, and the first bot pulls its image
+            self._wait_until_synced(0, time.time(), timeout)
+        except BaseException:
+            self.close()
+            raise
+
+    def eval(self, js: str, timeout: float = 30):
+        """Evaluate a JavaScript expression in the bot, and return its value (once it resolves, if it's a promise).
+
+        In scope are `bot`, the Mineflayer bot; `messages`, the chat and action bar messages it has received;
+        and bot.js's helpers.
+        """
+        self._requests += 1
+        request = self._requests
+        try:
+            self._process.stdin.write(json.dumps({"id": request, "js": js}) + "\n")
+            self._process.stdin.flush()
+        except (OSError, ValueError):
+            pass  # the bot has gone, and its last reply says why
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                reply = self._replies.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise HusknetError(f"{self.username} didn't answer `{js}` within {timeout:g}s") from None
+            if "unsupported" in reply or "left" in reply:
+                self._replies.put(reply)  # so later calls fail the same way
+                if "unsupported" in reply:
+                    raise Unsupported(reply["unsupported"])
+                raise HusknetError(f"{self.username}'s bot stopped: {reply['left']}")
+            if reply.get("id") == request:
+                if "error" in reply:
+                    raise HusknetError(f"{self.username} couldn't evaluate `{js}`: {reply['error']}")
+                return reply["value"]
+
+    def chat(self, message: str) -> None:
+        """Say something in chat, or run a command if it starts with a slash."""
+        self.eval(f"bot.chat({json.dumps(message)})")
+
+    def items(self) -> dict:
+        """The items in the bot's inventory, as {name: count}, e.g. {"diamond": 7}."""
+        return self.eval("items()")
+
+    def switch(self, server: str, timeout: float = 30) -> None:
+        """Move to another server with the proxy's /server command, and wait until HuskSync has synced the bot
+        there. Like joining, this raises an error if HuskSync can't, or hasn't within `timeout` seconds."""
+        since, switched = self.eval("messages.length"), time.time()
+        self.eval(f"join({json.dumps(server)})", timeout)
+        self.server = server
+        self._wait_until_synced(since, switched, timeout)
+
+    def wait_for_message(self, pattern: str, timeout: float = 30) -> str:
+        """Wait for a chat or action bar message that matches a regex, and return it. Each call reads on from the
+        message the last one returned, so it also finds messages that came before it was called."""
+        found = self._find_message(pattern, self._messages_read, timeout)
+        if not found:
+            raise HusknetError(f"{self.username} didn't get a message matching {pattern!r} within {timeout:g}s")
+        index, message = found
+        self._messages_read = index + 1
+        return message
+
+    def close(self) -> None:
+        """Leave the game."""
+        try:
+            self._process.stdin.close()  # the bot leaves when its input ends
+        except OSError:
+            pass
+        try:
+            self._process.wait(10)
+        except subprocess.TimeoutExpired:
+            filters = [arg for label in self._labels for arg in ("--filter", f"label={label}")]
+            subprocess.run(["docker", "rm", "--force", *docker_output("ps", "--quiet", *filters).split()],
+                           capture_output=True)
+            self._process.wait()
+        self._reader.join()
+
+    def __enter__(self) -> Bot:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    def _wait_until_synced(self, since: int, arrived: float, timeout: float) -> None:
+        """Wait until HuskSync has synced the bot on its server. `since` is how many messages the bot had before
+        it arrived there, and `arrived` when it did, as a time.time()."""
+        # HuskSync ignores a player's commands until it has synced their data, so ask for /list until the server
+        # answers. If HuskSync gives up instead, it tells the player.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.chat("/list")
+            found = self._find_message(f"players online|{re.escape(HUSKSYNC_SYNC_FAILED)}", since, 1)
+            if found and HUSKSYNC_SYNC_FAILED in found[1]:
+                raise self._sync_error(f"HuskSync couldn't sync {self.username}'s data on {self.server}", arrived)
+            if found:
+                return
+        raise self._sync_error(f"HuskSync didn't sync {self.username}'s data on {self.server} within {timeout:g}s",
+                               arrived)
+
+    def _sync_error(self, problem: str, arrived: float) -> HusknetError:
+        """An error for a failed sync, with the bot's last messages and what its server has logged since it arrived."""
+        messages = self.eval("messages.slice(-5)") or ["(none)"]
+        probes = ("issued server command: /list", "cancelPlayerEvent")  # what the server logs about our /list
+        # From a little before the bot arrived, for the server logging it joining and HuskSync starting to sync it
+        log = [line for line in logs_since(f"{self.network}-{self.server}", str(int(arrived) - 2))
+               if not any(probe in line for probe in probes)] or ["(nothing)"]
+        return HusknetError("\n".join([
+            problem, f"{self.username}'s last messages:", *(f"  {message}" for message in messages),
+            f"{self.server}'s log since {self.username} arrived, without the /list commands:",
+            *(f"  {line}" for line in log[-30:]),
+        ]))
+
+    def _find_message(self, pattern: str, start: int, timeout: float):
+        """The first message from index `start` on that matches `pattern`, as (index, message), or None if
+        there isn't one within `timeout` seconds."""
+        deadline = time.monotonic() + timeout
+        while True:
+            messages = self.eval(f"messages.slice({start})")
+            for index, message in enumerate(messages, start):
+                if re.search(pattern, message):
+                    return index, message
+            start += len(messages)
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(0.1)
+
+    def _read(self) -> None:
+        """Pass the bot's replies on to eval()."""
+        with self._process.stdout:
+            for line in self._process.stdout:
+                try:
+                    self._replies.put(json.loads(line))
+                except ValueError:
+                    sys.stderr.write(line)  # not a reply
+        self._replies.put({"left": "its container stopped"})
+
+
+# ── Command line ────────────────────────────────────────────────────────────────────────────────
+
+
+def project_name(value: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value):
+        raise argparse.ArgumentTypeError("use lowercase letters, digits, - and _")
+    return value
+
+
+def host_port(value: str) -> str:
+    host, _, port = value.rpartition(":")
+    if not port.isdigit() or int(port) > 65535:
+        raise argparse.ArgumentTypeError(f"expected [HOST:]PORT, got {value!r}")
+    return f"{host or '127.0.0.1'}:{port}"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--name", type=project_name, default="husknet",
+                        help="network name, to run several side by side (default: husknet)")
+
+    network = argparse.ArgumentParser(add_help=False)
+    network.add_argument("targets", nargs="*", metavar="paper|folia|fabric|VERSION",
+                         help="platform (default: paper) and Minecraft version (default: the newest you've built)")
+    network.add_argument("-s", "--servers", type=int, default=2, choices=range(1, len(SERVERS) + 1), metavar="N",
+                         help="number of servers behind the proxy (default: 2, alpha and beta)")
+    network.add_argument("--db", choices=DATABASES, default="mariadb", help="database (default: mariadb)")
+    network.add_argument("--jar", help="HuskSync jar to install (default: the newest matching build in target/)")
+    network.add_argument("--plugin", action="append", default=[], metavar="JAR|DIR|URL|SLUG",
+                         help="extra plugin or mod: a jar, a directory of jars, a URL or a Modrinth project")
+    network.add_argument("--set", action="append", default=[], dest="settings", metavar="KEY=VALUE",
+                         help="HuskSync config.yml setting, e.g. synchronization.mode=DELAY")
+    network.add_argument("-e", "--env", action="append", default=[], metavar="KEY=VALUE",
+                         help="environment variable for every server: any itzg/minecraft-server option, e.g. MEMORY=4G")
+    network.add_argument("--op", action="append", default=[], metavar="PLAYER", help="make a player operator")
+    network.add_argument("--port", type=host_port, default="127.0.0.1:25565", metavar="[HOST:]PORT",
+                         help="where the proxy listens (default: 127.0.0.1:25565; port 0 picks a free one)")
+    network.add_argument("--java", type=int, metavar="N", help="Java version (default: what Mojang requires)")
+
+    parser = argparse.ArgumentParser(prog=PROG, description=__doc__.split("\n\n")[0],
+                                     epilog=f"Run `{PROG} COMMAND --help` for a command's options.")
+    commands = parser.add_subparsers(dest="action", required=True, metavar="COMMAND")
+    start = commands.add_parser("up", parents=[common, network], help="start a network, or update it to match",
+                                description="Start a network, or update a running one to match (rebuilt jars are"
+                                            " redeployed). Options that take a value can be repeated.")
+    start.add_argument("--compose", action="append", default=[], dest="overrides", metavar="FILE",
+                       help="Compose file to merge over the generated one")
+    remove = commands.add_parser("down", parents=[common], help="remove a network and everything it created")
+    remove.add_argument("--images", action="store_true", help="also remove the Docker images it pulled")
+    commands.add_parser("status", parents=[common], help="show a network's services")
+    logs = commands.add_parser("logs", parents=[common], help="follow logs")
+    logs.add_argument("services", nargs="*", metavar="SERVICE", help="alpha, beta, ..., proxy, db or redis (default: all)")
+    open_console = commands.add_parser("console", parents=[common], help="open a server, db or redis console",
+                                       description="Open a console: RCON on a server, or the db or redis client."
+                                                   " With a COMMAND, run it and exit.")
+    open_console.add_argument("service", metavar="SERVICE", help="alpha, beta, ..., db or redis")
+    open_console.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND")
+    reboot = commands.add_parser("restart", parents=[common], help="restart services, keeping their data")
+    reboot.add_argument("services", nargs="*", metavar="SERVICE", help="services to restart (default: all)")
+    commands.add_parser("config", parents=[common, network], help="print the Compose file `up` would use")
+    return parser
+
+
+def main(argv=None) -> int:
+    global PROG
+    PROG = os.path.basename(sys.argv[0]) if os.path.isabs(sys.argv[0]) else sys.argv[0]
+    args = build_parser().parse_args(argv)
+    try:
+        if args.action in ("up", "config"):
+            spec = resolve(args.targets, jar=args.jar, name=args.name, servers=args.servers, db=args.db,
+                           plugins=args.plugin, husksync=parse_pairs(args.settings, nested=True),
+                           env=parse_pairs(args.env), ops=args.op, port=args.port, java=args.java or 0)
+            if args.action == "config":
+                print(json.dumps(compose_file(spec), indent=2))
+            else:
+                up(spec, args.overrides)
+        elif args.action == "down":
+            down(args.name, args.images)
+        elif args.action == "status":
+            status(args.name)
+        elif args.action == "logs":
+            return docker("compose", "-p", args.name, "logs", "--follow", "--tail", "200", *args.services)
+        elif args.action == "console":
+            return console(args.name, args.service, args.command)
+        elif args.action == "restart":
+            restart(args.name, args.services)
+    except HusknetError as error:
+        print(red(f"{PROG}: {error}"), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        if args.action == "up":
+            print(f"\nStopped waiting; the network carries on starting (`{PROG} status{name_option(args.name)}`).")
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
