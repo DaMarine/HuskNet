@@ -66,10 +66,10 @@ class NetworkTest(unittest.TestCase):
     def test_inventory_follows_a_player_to_another_server(self):
         alice = self.bot("Alice")  # joins alpha, the proxy's first server
         alice.chat("/give Alice diamond 7")
-        self.assertEventually({"diamond": 7}, alice.items)
+        self.assertEventually(7, lambda: alice.count("diamond"))
         alice.switch("beta")
         alice.wait_for_message("Data synchronized")  # HuskSync's notification, on the action bar
-        self.assertEventually({"diamond": 7}, alice.items)
+        self.assertEventually(7, lambda: alice.count("diamond"))
 
 
 if __name__ == "__main__":

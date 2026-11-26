@@ -42,6 +42,9 @@ PROXY_IMAGE = "itzg/mc-proxy:java25"  # Velocity 4 needs Java 25
 REDIS_IMAGE = "redis:8-alpine"
 BOT_IMAGE = "node:24-alpine"  # runs bot.js
 MINEFLAYER = "mineflayer@4"  # installed in each bot's container as it starts, which takes a few seconds
+# Translates for bots on Minecraft versions Mineflayer can't join yet. The image is built from ViaProxy's main
+# branch, which supports new versions before a release does, and is pulled each time ViaProxy starts.
+VIAPROXY_IMAGE = "ghcr.io/viaversion/viaproxy:latest"
 # Shared by the proxy and its servers. It needn't be secret: only the proxy is reachable from outside Docker.
 FORWARDING_SECRET = "husknet"
 
@@ -50,6 +53,8 @@ HUSKSYNC_READY = "Successfully initialized data syncer"
 HUSKSYNC_FAILED = "HuskSync has failed to load"
 # What HuskSync tells a player, in its default language, when it can't sync their data
 HUSKSYNC_SYNC_FAILED = "Failed to synchronize your data"
+# What the server tells a player who runs a command they aren't allowed to, or that doesn't exist
+UNKNOWN_COMMAND = "Unknown or incomplete command"
 
 
 class HusknetError(Exception):
@@ -502,6 +507,11 @@ def down(name: str, images: bool = False) -> None:
     used = docker_output("ps", "--all", "--filter", f"label=com.docker.compose.project={name}",
                          "--format", "{{.Image}}").split()
     if resources(name):
+        # Compose only removes its own containers, and keeps the network while anything else is on it
+        viaproxy = docker_output("ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={name}",
+                                 "--filter", "label=husknet.viaproxy").split()
+        if viaproxy:
+            docker_output("rm", "--force", *viaproxy)
         docker("compose", "-p", name, "down", "--volumes", "--remove-orphans")
         # Compose finds a project's resources by label; sweep up anything it missed
         for kind, ids in resources(name).items():
@@ -517,7 +527,7 @@ def down(name: str, images: bool = False) -> None:
         print(f"  Its images stay cached for next time; `{PROG} down --images` removes them too.")
         return
     candidates = dict.fromkeys([*used, SERVER_IMAGE.format(java=21), SERVER_IMAGE.format(java=25), PROXY_IMAGE,
-                                REDIS_IMAGE, BOT_IMAGE, *(db.image for db in DATABASES.values())])
+                                REDIS_IMAGE, BOT_IMAGE, VIAPROXY_IMAGE, *(db.image for db in DATABASES.values())])
     removed, in_use = [], []
     for image in candidates:
         if docker_output("images", "--quiet", image).strip():
@@ -745,7 +755,42 @@ bold, green, red = _style("1"), _style("32"), _style("31")
 
 
 class Unsupported(HusknetError):
-    """Mineflayer, which runs the bots, can't join the network's Minecraft version (yet)."""
+    """Bots can't join the network's Minecraft version yet: Mineflayer, which runs them, can't, and nor can ViaProxy
+    translate to it."""
+
+
+def start_viaproxy(name: str, version: str) -> str:
+    """Start ViaProxy (https://github.com/ViaVersion/ViaProxy) in front of a network's proxy, so bots can join its
+    Minecraft `version` as an older one, and return its host name. One already running for the version is reused.
+    It stays up until `down`, or until a bot needs it for a newer version after an upgrade, which replaces it.
+    Raises Unsupported if ViaProxy can't translate to the version yet.
+    """
+    container = f"{name}-viaproxy"
+    labels = [f"com.docker.compose.project={name}", f"husknet.viaproxy={version}"]
+    if docker_output("ps", "--quiet", *(arg for label in labels for arg in ("--filter", f"label={label}"))).strip():
+        return "viaproxy"
+    subprocess.run(["docker", "rm", "--force", container], capture_output=True)  # one for an older version
+    # Like the bots, it isn't one of Compose's containers, so `up` leaves it running and `down` removes it by label
+    docker_output("run", "--detach", "--pull", "always", "--name", container, "--network", f"{name}_default",
+                  "--network-alias", "viaproxy", *(arg for label in labels for arg in ("--label", label)),
+                  "--entrypoint", "java", VIAPROXY_IMAGE, "-DskipUpdateCheck", "-jar", "/app/ViaProxy.jar", "cli",
+                  "--bind-address", "0.0.0.0:25565", "--backend-address", "proxy:25565", "--backend-version", version)
+    deadline = time.monotonic() + 60
+    while True:
+        result = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
+        log = result.stdout + result.stderr
+        # ViaProxy warns about a version it doesn't know, then carries on, unable to translate to it
+        if "Invalid backend version" in log:
+            subprocess.run(["docker", "rm", "--force", container], capture_output=True)
+            raise Unsupported(f"Mineflayer can't join Minecraft {version} yet, and nor can the newest ViaProxy"
+                              " translate to it")
+        if "Binding proxy server to" in log:  # the last thing it logs as it starts
+            return "viaproxy"
+        running = docker_output("inspect", "--format", "{{.State.Running}}", container).strip() == "true"
+        if not running or time.monotonic() > deadline:
+            raise HusknetError("\n".join(["ViaProxy didn't start. The end of its log:",
+                                          *(f"  {line}" for line in log.splitlines()[-20:])]))
+        time.sleep(0.5)
 
 
 class Bot:
@@ -757,6 +802,11 @@ class Bot:
     The bot is a Mineflayer bot (https://github.com/PrismarineJS/mineflayer) running bot.js in a container on
     the network. `eval()` runs JavaScript in it, and the other methods are shortcuts. `close()` it, or use it
     in a `with` block, to leave.
+
+    On a Minecraft version Mineflayer can't join yet, the bot joins as the newest one it can, through ViaProxy
+    (see start_viaproxy). It then sees the game as that version has it: newer items turn into older ones, for
+    one, so `count()` asks the server instead. If ViaProxy can't translate to the version either, this raises
+    Unsupported.
     """
 
     def __init__(self, name: str, username: str, timeout: float = 30):
@@ -781,7 +831,11 @@ class Bot:
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
         try:
-            self.eval("spawned", 180)  # installing Mineflayer takes a few seconds, and the first bot pulls its image
+            # The bot answers once Mineflayer is installed, which takes a few seconds (and the first bot pulls its
+            # image). It joins as the network's version if Mineflayer can, or else as an older one, through ViaProxy.
+            joins_as = self.eval("joinAs", 180)
+            host = "proxy" if joins_as == current["version"] else start_viaproxy(name, current["version"])
+            self.eval(f"connect({json.dumps(host)})", 60)  # resolves once the bot has spawned
             self._wait_until_synced(0, time.time(), timeout)
         except BaseException:
             self.close()
@@ -806,10 +860,8 @@ class Bot:
                 reply = self._replies.get(timeout=max(0.0, deadline - time.monotonic()))
             except queue.Empty:
                 raise HusknetError(f"{self.username} didn't answer `{js}` within {timeout:g}s") from None
-            if "unsupported" in reply or "left" in reply:
+            if "left" in reply:
                 self._replies.put(reply)  # so later calls fail the same way
-                if "unsupported" in reply:
-                    raise Unsupported(reply["unsupported"])
                 raise HusknetError(f"{self.username}'s bot stopped: {reply['left']}")
             if reply.get("id") == request:
                 if "error" in reply:
@@ -820,9 +872,13 @@ class Bot:
         """Say something in chat, or run a command if it starts with a slash."""
         self.eval(f"bot.chat({json.dumps(message)})")
 
-    def items(self) -> dict:
-        """The items in the bot's inventory, as {name: count}, e.g. {"diamond": 7}."""
-        return self.eval("items()")
+    def count(self, item: str) -> int:
+        """How many of an item the bot has in its inventory, e.g. `count("diamond")`, as its server counts them."""
+        # Folia has no /data, and its /clear can't count
+        reply = command(self.network, self.server, "execute", "if", "items", "entity", self.username, "container.*",
+                        item)
+        found = re.search(r"Test passed, count: (\d+)", reply)
+        return int(found[1]) if found else 0  # "Test failed" if there are none
 
     def switch(self, server: str, timeout: float = 30) -> None:
         """Move to another server with the proxy's /server command, and wait until HuskSync has synced the bot
@@ -871,9 +927,15 @@ class Bot:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.chat("/list")
-            found = self._find_message(f"players online|{re.escape(HUSKSYNC_SYNC_FAILED)}", since, 1)
+            found = self._find_message(
+                f"players online|{re.escape(HUSKSYNC_SYNC_FAILED)}|{re.escape(UNKNOWN_COMMAND)}", since, 1)
             if found and HUSKSYNC_SYNC_FAILED in found[1]:
                 raise self._sync_error(f"HuskSync couldn't sync {self.username}'s data on {self.server}", arrived)
+            if found and UNKNOWN_COMMAND in found[1]:
+                raise HusknetError(f"{self.username} isn't allowed to run /list, which Bot uses to tell when HuskSync"
+                                   f" has synced them. On Paper and Folia, only operators can run it: make"
+                                   f' {self.username} one with ops=["{self.username}"] in the Spec, or'
+                                   f" `{PROG} up --op {self.username}`.")
             if found:
                 return
         raise self._sync_error(f"HuskSync didn't sync {self.username}'s data on {self.server} within {timeout:g}s",

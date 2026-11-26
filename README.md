@@ -111,10 +111,10 @@ config files the servers need (HuskSync's `config.yml`, `paper-global.yml`, `vel
 file, and Compose copies them into the containers. The only host files involved are your jars and `bot.js`,
 which are mounted read-only.
 
-Everything a network creates lives in Docker, labelled with its Compose project, and so do its bots. `down`
-removes it all, then checks by label that nothing is left. Docker keeps the images it downloaded (about 3 GB
-for one Java version and database) so the next `up` is quick. `down --images` removes those too, leaving only
-Docker itself.
+Everything a network creates lives in Docker, labelled with its Compose project, and so do its bots and
+ViaProxy. `down` removes it all, then checks by label that nothing is left. Docker keeps the images it
+downloaded (about 3 GB for one Java version and database) so the next `up` is quick. `down --images` removes
+those too, leaving only Docker itself.
 
 ## Tests
 
@@ -132,8 +132,20 @@ HUSKNET_E2E=1 python3 -B -m unittest discover -s tests -p test_network.py   # Pa
 HUSKNET_E2E="fabric 1.21.8" python3 -B -m unittest discover -s tests -p test_network.py
 ```
 
-The bot test is skipped on Minecraft versions that Mineflayer, which runs the bots, can't join yet. At the
-moment it supports versions up to 26.1.
+The upgrade tests save some players' data on one Minecraft version and upgrade the network in place to a newer
+one. Then they check that HuskSync upgraded the players' items exactly once, including when an admin restores a
+snapshot from before the upgrade. Both versions need a HuskSync build. The first must be older than 1.21.4 and
+the second 1.21.4 or newer, because the test item is one that 1.21.4 changed:
+
+```sh
+HUSKNET_E2E_UPGRADE=1 python3 -B -m unittest discover -s tests -p test_upgrade.py   # Paper, 1.21.1 to 1.21.8
+HUSKNET_E2E_UPGRADE="fabric 1.21.1 1.21.8" python3 -B -m unittest discover -s tests -p test_upgrade.py
+```
+
+On Minecraft versions that Mineflayer, which runs the bots, can't join yet, the bots join through
+[ViaProxy](https://github.com/ViaVersion/ViaProxy) as the newest version Mineflayer can. Tests with bots are only
+skipped on versions ViaProxy can't translate to yet either, which is usually a version that came out in the last
+few days.
 
 ### Writing tests
 
@@ -150,7 +162,7 @@ server logged meanwhile, which matters because the network and its logs are gone
 ```python
 alice = husknet.Bot(spec.name, "Alice")      # joins alpha, the proxy's first server
 alice.chat("/give Alice diamond 7")          # an operator's command, so the Spec needs ops=["Alice"]
-alice.items()                                # {"diamond": 7}
+alice.count("diamond")                       # 7, counted by the server
 alice.switch("beta")                         # returns once HuskSync has synced Alice on beta
 alice.wait_for_message("Data synchronized")  # chat and action bar messages
 alice.eval("bot.experience.level")           # anything else Mineflayer can do
@@ -160,6 +172,10 @@ alice.close()
 Each bot is a [Mineflayer](https://github.com/PrismarineJS/mineflayer) bot running [`bot.js`](bot.js) in a
 Node container on the network. `eval()` runs JavaScript in it, and the other methods are shortcuts for it, so
 a new one is usually a line or two.
+
+A bot that joins through ViaProxy sees the game as its own, older version has it. Items that version doesn't
+have turn into ones it does, for example. So check what players have on the server, with `count()` or
+`command()` (`data get entity`, say), rather than through the bot. Folia doesn't have `/data`, though.
 
 ## How it works
 
@@ -174,5 +190,12 @@ a new one is usually a line or two.
   database and Redis. It stops with that server's error if HuskSync fails to load.
 - A bot's container installs Mineflayer as it starts, which takes a few seconds, then joins through the
   proxy. Python sends it JavaScript over stdin and reads the results from stdout.
+- No list of versions decides when bots need ViaProxy. Each bot asks the Mineflayer it just installed whether it
+  can join the network's version, using the same check Mineflayer makes itself. If it can't, Python starts
+  ViaProxy on the network in front of the proxy, and the bot joins through it as Mineflayer's newest version.
+  ViaProxy's image is built from its main branch and pulled each time it starts. So a new Minecraft version goes
+  through ViaProxy once ViaProxy supports it, then straight to the proxy once a Mineflayer release does.
+  ViaProxy stays up for later bots until `down`. After an upgrade, the next bot replaces it with one for the new
+  version.
 - Images and their versions are constants at the top of `husknet`. A new platform or database is an entry
   in `PLATFORMS` or `DATABASES` plus the lines in `compose_file()` that use it.
