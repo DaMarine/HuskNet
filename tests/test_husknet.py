@@ -232,5 +232,25 @@ class ParsePairsTest(unittest.TestCase):
                 husknet.parse_pairs(items, nested=True)
 
 
+class BotTest(unittest.TestCase):
+    def test_counts_items_in_either_reply_format(self):
+        bot = husknet.Bot.__new__(husknet.Bot)  # without joining
+        bot.network, bot.server, bot.username = "husknet", "alpha", "Alice"
+        for reply, count in (("Test passed, count: 3", 3), ("Test passed. Count: 64", 64), ("Test failed", 0)):
+            with self.subTest(reply=reply), mock.patch.object(husknet, "command", return_value=reply):
+                self.assertEqual(count, bot.count("diamond"))
+
+
+class StartViaproxyTest(unittest.TestCase):
+    def test_quotes_the_backend_version(self):
+        logs = subprocess.CompletedProcess([], 0, "Binding proxy server to 0.0.0.0:25565", "")
+        with mock.patch.object(husknet, "docker_output", return_value="") as docker, \
+                mock.patch.object(husknet.subprocess, "run", return_value=logs):
+            self.assertEqual("viaproxy", husknet.start_viaproxy("husknet", "26.3"))
+        args = docker.call_args_list[-1].args
+        self.assertEqual('"26.3"', args[args.index("--backend-version") + 1])
+        self.assertIn("husknet.viaproxy=26.3", args)  # the label, which finds it to reuse, isn't quoted
+
+
 if __name__ == "__main__":
     unittest.main()

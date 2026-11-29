@@ -770,11 +770,13 @@ def start_viaproxy(name: str, version: str) -> str:
     if docker_output("ps", "--quiet", *(arg for label in labels for arg in ("--filter", f"label={label}"))).strip():
         return "viaproxy"
     subprocess.run(["docker", "rm", "--force", container], capture_output=True)  # one for an older version
-    # Like the bots, it isn't one of Compose's containers, so `up` leaves it running and `down` removes it by label
+    # Like the bots, it isn't one of Compose's containers, so `up` leaves it running and `down` removes it by label.
+    # ViaProxy reads its arguments as YAML, so the version is quoted: unquoted, it reads 26.3 as a number, and exits.
     docker_output("run", "--detach", "--pull", "always", "--name", container, "--network", f"{name}_default",
                   "--network-alias", "viaproxy", *(arg for label in labels for arg in ("--label", label)),
                   "--entrypoint", "java", VIAPROXY_IMAGE, "-DskipUpdateCheck", "-jar", "/app/ViaProxy.jar", "cli",
-                  "--bind-address", "0.0.0.0:25565", "--backend-address", "proxy:25565", "--backend-version", version)
+                  "--bind-address", "0.0.0.0:25565", "--backend-address", "proxy:25565",
+                  "--backend-version", json.dumps(version))
     deadline = time.monotonic() + 60
     while True:
         result = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
@@ -877,7 +879,8 @@ class Bot:
         # Folia has no /data, and its /clear can't count
         reply = command(self.network, self.server, "execute", "if", "items", "entity", self.username, "container.*",
                         item)
-        found = re.search(r"Test passed, count: (\d+)", reply)
+        # "Test passed, count: 3" on 1.x, and "Test passed. Count: 3" on 26.x
+        found = re.search(r"Test passed[,.] count: (\d+)", reply, re.IGNORECASE)
         return int(found[1]) if found else 0  # "Test failed" if there are none
 
     def switch(self, server: str, timeout: float = 30) -> None:
